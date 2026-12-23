@@ -68,6 +68,8 @@ int read_key()
 	return (unsigned char)c;
 }
 
+
+
 int main(void)
 {
 	configure_terminal();
