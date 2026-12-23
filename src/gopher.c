@@ -122,13 +122,59 @@ int main(void)
 	send(sock, req, strlen(req), 0);
 	
 	// 5. Получить ответ
+	/*
 	char buf[1024];
 	ssize_t bytes;
 	while ((bytes = recv(sock, buf, sizeof(buf) - 1, 0)) > 0) {
 		buf[bytes] = '\0';
 		printf("|%s|\n", buf);
 	}
+	*/
 
+	size_t page_len = 0;
+	char *page = gopher_recv_all(sock, &page_len);
+	if (!page) return 1;
+
+	char *line = page;
+	while (line && *line != '\0') {
+		char *next = find_char(line, '\n');
+
+		if (next) {
+			*next = '\0';
+
+			if (next > line && *(next - 1) == '\r') {
+				*(next - 1) = '\0';
+			}
+
+			++next;
+		} else {
+			// это после .\r\n должно быть поэтому next и нет
+			// + указатель должен быть на \0
+			size_t len = strlen(line);
+			if (len > 0 && line[len - 1] == '\r') {
+				line[len - 1] = '\0';
+			}
+		}
+
+		// финальная строка с точкой
+		if (strcmp(line, ".") == 0) {
+			break;
+		}
+
+		struct gopher_str item = {0};
+		if (gopher_parse(line, &item) == 0) {
+			//printf("[%c] %s -> %s (%s:%d)\n", 
+			//	   item.type, item.display, item.selector, item.host, item.port);
+			printf("%s\n", item.display);
+		}
+
+		// переход к следующей строке
+		line = next;
+	}
+
+	free(page);
+	page = NULL;
+	
 	// 6. закрыть сокет
 	close(sock);
 	printf("Hello, Gopher!\n");
