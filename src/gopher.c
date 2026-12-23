@@ -7,13 +7,8 @@
 #include <sys/socket.h>
 #include <netdb.h>
 
-struct gopher_str {
-	char type;
-	char *display;
-	char *selector;
-	char *host;
-	int port;
-};
+#include "gopher.h"
+#include "ansi_colors.h"
 
 static char *find_char(const char *str, const char c)
 {
@@ -26,7 +21,7 @@ static char *find_char(const char *str, const char c)
 	return NULL;
 }
 
-int gopher_parse(char *s, struct gopher_str *out)
+int gopher_parse(char *s, GopherItem *out)
 {
 	if (!s || s[0] == '\0' || strcmp(s, ".") == 0) return -1;
 	out->type = s[0];
@@ -88,95 +83,223 @@ char *gopher_recv_all(int sock, size_t *out_len)
 	return buf;
 }
 
-int main(void)
+// 0 - для 1 строки, 1 - до конца страницы, -1 - ошибка
+int gopher_next_line(char **cursor, GopherItem *out)
 {
-	// 1. получить IP
-	struct addrinfo hints = {0}, *res;
+	if (!cursor || !*cursor || **cursor == '\0') {
+		return 1;
+	}
+	
+	char *line = *cursor;
+	char *next = find_char(line, '\n');
+
+	if (next) {
+		*next = '\0';
+		if (next > line && *(next - 1) == '\r') {
+			*(next - 1) = '\0';
+		}
+		*cursor = next + 1;
+	} else {
+		// это после .\r\n должно быть поэтому next и нет
+		// + указатель должен быть на \0
+		size_t len = strlen(line);
+		if (len > 0 && line[len - 1] == '\r') {
+			line[len - 1] = '\0';
+		}
+		*cursor = line + len;
+	}
+
+	// финальная строка с точкой
+	if (strcmp(line, ".") == 0) {
+		return 1;
+	}
+
+	if (gopher_parse(line, out) == 0) {
+		return 0;
+	}
+	return -1;
+}
+
+static struct addrinfo *resolve_host(const char *host, int port)
+{
+	struct addrinfo hints = {0};
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 
-	if (getaddrinfo("gopher.floodgap.com", "70", &hints, &res) != 0) {
-		perror("getaddrinfo");
-		return 1;
+	char port_str[6];
+	snprintf(port_str, sizeof(port_str), "%d", port);
+	
+	struct addrinfo *res = NULL;
+	int rc = getaddrinfo(host, port_str, &hints, &res);
+	if (rc != 0) {
+		fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(rc));
+		return NULL;
+	}
+	return res;
+}
+
+static int connect_to_host(const char *host, int port)
+{
+	struct addrinfo *servinfo = resolve_host(host, port);
+	if (servinfo == NULL) {
+		return -1;
 	}
 	
-	// 2. создать сокет
-	int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-	if (sock < 0) {
-		perror("socket");
-		freeaddrinfo(res);
-		return 1;
-	}
-	
-	// 3. Подключиться к сокету
-	if (connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
-		perror("connect");
+	int sock = -1;
+
+	for (struct addrinfo *p = servinfo; p != NULL; p = p->ai_next) {
+		sock = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+		if (sock < 0) continue; // не удалось, пробуем следующий
+
+		if (connect(sock, p->ai_addr, p->ai_addrlen) == 0) break; // подключились
+
+		// не смогли - закрываем сокет
 		close(sock);
-		freeaddrinfo(res);
-		return 1;
+		sock = -1;
 	}
-	freeaddrinfo(res);
-
-	// 4. Отправить сообщение
-	const char *req = "\r\n";
-	send(sock, req, strlen(req), 0);
 	
-	// 5. Получить ответ
-	/*
-	char buf[1024];
-	ssize_t bytes;
-	while ((bytes = recv(sock, buf, sizeof(buf) - 1, 0)) > 0) {
-		buf[bytes] = '\0';
-		printf("|%s|\n", buf);
+	freeaddrinfo(servinfo);
+	return sock;
+}
+
+static int send_all(int sock, const char *buf, size_t len)
+{
+	size_t total = 0;
+	while (total < len) {
+		ssize_t n = send(sock, buf + total, len - total, 0);
+		if (n <= 0) return -1;
+		total += (size_t)n;
 	}
-	*/
+	return 0;
+}
 
-	size_t page_len = 0;
-	char *page = gopher_recv_all(sock, &page_len);
-	if (!page) return 1;
+static int gopher_parse_page(GopherPage *page)
+{
+	char *cursor = page->raw;
+	GopherItem g = {0};
+	size_t cap = 0;
 
-	char *line = page;
-	while (line && *line != '\0') {
-		char *next = find_char(line, '\n');
-
-		if (next) {
-			*next = '\0';
-
-			if (next > line && *(next - 1) == '\r') {
-				*(next - 1) = '\0';
-			}
-
-			++next;
-		} else {
-			// это после .\r\n должно быть поэтому next и нет
-			// + указатель должен быть на \0
-			size_t len = strlen(line);
-			if (len > 0 && line[len - 1] == '\r') {
-				line[len - 1] = '\0';
-			}
+	int status;
+	while ((status = gopher_next_line(&cursor, &g)) != 1) {
+		if (status < 0) continue;
+		
+		if (page->count >= cap) {
+			size_t new_cap = cap == 0 ? 16 : cap * 2;
+			GopherItem *tmp = realloc(page->items, new_cap * sizeof(GopherItem));
+			if (!tmp) return -1;
+			page->items = tmp;
+			cap = new_cap;
 		}
 
-		// финальная строка с точкой
-		if (strcmp(line, ".") == 0) {
-			break;
-		}
-
-		struct gopher_str item = {0};
-		if (gopher_parse(line, &item) == 0) {
-			//printf("[%c] %s -> %s (%s:%d)\n", 
-			//	   item.type, item.display, item.selector, item.host, item.port);
-			printf("%s\n", item.display);
-		}
-
-		// переход к следующей строке
-		line = next;
+		GopherItem *item = &page->items[page->count++];
+		item->type = g.type;
+		item->display = g.display;
+		item->selector = g.selector;
+		item->host = g.host;
+		item->port = g.port;
 	}
+	return 0;
+}
 
-	free(page);
-	page = NULL;
+void gopher_page_free(GopherPage *page)
+{
+	if (!page) return;
+	free(page->items);
+	free(page->raw);
+	memset(page, 0, sizeof(*page));
+}
+
+int gopher_fetch(const char *host, int port, const char *selector, char type, GopherPage *out_page)
+{
+	if (!host || !out_page) return -1;
 	
-	// 6. закрыть сокет
+	int sock = connect_to_host(host, port);
+	if (sock < 0) {
+		return -1;
+	}
+
+	const char *sel = selector ? selector : "";
+	// лениво слева на право
+	if (send_all(sock, sel, strlen(sel)) < 0 || send_all(sock, "\r\n", 2) < 0) {
+		close(sock);
+		return -1;
+	}
+
+	size_t raw_len = 0;
+	char *raw_data = gopher_recv_all(sock, &raw_len);
 	close(sock);
-	printf("Hello, Gopher!\n");
+	if (!raw_data) return -1;
+
+	memset(out_page, 0, sizeof(*out_page));
+	out_page->raw = raw_data;
+	out_page->raw_len = raw_len;
+
+	// парсим только есть это меню 1 или поиск 7
+	if (type == '1' || type == '7') {
+		if (gopher_parse_page(out_page) < 0) {
+			gopher_page_free(out_page);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+int main(void)
+{
+	GopherPage page;
+
+	if (gopher_fetch("gopher.floodgap.com", 70, "", '1', &page) == 0) {
+		for (size_t i = 0; i < page.count; i++) {
+			GopherItem *item = &page.items[i];
+
+
+			char *type_prefix = NULL;
+			char *style_start = "";
+			char *style_end = "";
+			switch (item->type) {
+			case 'i':
+				type_prefix = "";
+				break;
+			case '0':
+				style_start = ANSI_GREEN;
+				type_prefix = "FILE";
+				style_end = ANSI_RESET;
+				break;
+			case '1':
+				style_start = ANSI_UNDERLINE ANSI_CYAN;
+				type_prefix = "DIR/";
+				style_end = ANSI_RESET;
+				break;
+			case '7':
+				style_start = ANSI_ITALIC ANSI_MAGENTA;
+				type_prefix = "SRCH>";
+				style_end = ANSI_RESET;
+				break;
+			case '9':
+				style_start = ANSI_YELLOW;
+				type_prefix = "BIN";
+				style_end = ANSI_RESET;
+				break;
+			case 'I':
+				type_prefix = "IMG";
+				break;
+			case 'g':
+				type_prefix = "GIF";
+				break;
+			case '?':
+				type_prefix = "?";
+				break;
+			default:
+				printf("[%-4c] %s\n", item->type, item->display);
+				break;
+			}
+
+			if (type_prefix) {
+				printf("%-6s" "%s%s%s\n", type_prefix, style_start, item->display, style_end);
+			}
+		}
+		gopher_page_free(&page);
+	}
+	
 	return 0;
 }
